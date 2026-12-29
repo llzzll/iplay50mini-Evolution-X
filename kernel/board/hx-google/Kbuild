@@ -1,0 +1,3 @@
+obj-m += t811m_himax.o
+t811m_himax-objs := himax_common.o himax_platform.o himax_ic_incell_core.o himax_ic_HX83102.o
+ccflags-y += -D__HIMAX_MOD__ -DCONFIG_TOUCHSCREEN_HIMAX_INCELL -DCONFIG_TOUCHSCREEN_HIMAX_IC_HX83102 -D__HIMAX_HX83102_MOD__ -Wno-error

@@ -1,0 +1,9 @@
+obj-m += mtk_vcodec_common/ mtk_vcodec_dec_v1/ mtk_vcodec_enc_v1/ mtk_vcu/ vcp/ vcp_status/
+obj-m += adsp/ audio_ipi/ mtk_scp_audiocommon/ mtk_scp_audio/ snd_soc_audiodsp_common/
+obj-m += irq_dbg/ ccci_md_clk/ ccci_rtc/ thermal_interface/ rps_perf/
+obj-m += mtk_smi_dbg/
+obj-m += mmprofile/
+obj-m += mtk_slbc/
+obj-m += mtk_mml/
+obj-m += gz_log_mod/
+obj-m += mcDrvModule/

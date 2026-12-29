@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.evolution.t811m.display" android:versionCode="9" android:versionName="9">
+    <uses-sdk android:minSdkVersion="36" android:targetSdkVersion="37"/>
+    <application android:hasCode="false" android:label="T811M Display"/>
+    <overlay android:targetPackage="android" android:isStatic="true" android:priority="410"/>
+</manifest>

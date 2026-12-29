@@ -1,0 +1,6 @@
+ro.com.google.acsa=true
+ro.com.google.clientidbase=android-skythtek
+ro.com.google.gmsversion=13_202304
+ro.opa.eligible_device=true
+ro.setupwizard.rotation_locked=false
+setupwizard.feature.checkin_timeout_enabled=false

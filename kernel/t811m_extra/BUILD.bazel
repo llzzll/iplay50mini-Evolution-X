@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0
+load("//build/kernel/kleaf:kernel.bzl", "ddk_module")
+ddk_module(
+    name = "mtk_scpsys",
+    out = "mtk_scpsys.ko",
+    kernel_build = "//common/mindone:mindone",
+    srcs = ["mtk_scpsys/mtk-scpsys-common.c", "mtk_scpsys/mtk-scpsys-mt6789.c"],
+    hdrs = ["common/mindone/compat.h", "mtk_scpsys/mtk-scpsys.h", "mtk_scpsys/scpsys.h", "mtk_scpsys/dt-bindings/power/mt6873-power.h", "mtk_scpsys/dt-bindings/power/mt6853-power.h", "mtk_scpsys/dt-bindings/power/mt6789-power.h"],
+    includes = ["mtk_scpsys", "common"],
+    deps = ["//common/mindone/modules:mindone_headers", "//common/mindone/modules:mindone_dt_bindings"],
+)
+ddk_module(
+    name = "spi_mt65xx",
+    out = "spi_mt65xx.ko",
+    kernel_build = "//common/mindone:mindone",
+    srcs = ["spi_mt65xx/spi_mt65xx.c"],
+    hdrs = ["common/mindone/compat.h", "spi_mt65xx/spi-fsl-spi.h", "spi_mt65xx/spi-bcm-qspi.h", "spi_mt65xx/spi-pxa2xx.h", "spi_mt65xx/spi-dw.h", "spi_mt65xx/spi-test.h", "spi_mt65xx/spi-fsl-lib.h", "spi_mt65xx/internals.h", "spi_mt65xx/spi-fsl-cpm.h", "spi_mt65xx/spi-s3c24xx-regs.h", "spi_mt65xx/linux/platform_data/spi-mt65xx.h"],
+    includes = ["spi_mt65xx", "common"],
+    deps = ["//common/mindone/modules:mindone_headers", "//common/mindone/modules:mindone_dt_bindings", "//common/mindone/modules:tkcore"],
+)
+ddk_module(
+    name = "leds_mtk_pwm",
+    out = "leds_mtk_pwm.ko",
+    kernel_build = "//common/mindone:mindone",
+    srcs = ["leds_mtk_pwm/leds-mtk-pwm.c"],
+    hdrs = ["common/mindone/compat.h", "leds_mtk_pwm/leds-mtk.h"],
+    includes = ["leds_mtk_pwm", "common"],
+    deps = ["//common/mindone/modules:mindone_headers", "//common/mindone/modules:mindone_dt_bindings", "//common/mindone/modules:mindone_batch_l1_3", "//common/mindone/modules:mediatek_drm"],
+)
+ddk_module(
+    name = "clk_mt6789_disp_dsc",
+    out = "clk_mt6789_disp_dsc.ko",
+    kernel_build = "//common/mindone:mindone",
+    srcs = ["clk_mt6789_disp_dsc/clk-mt6789-disp_dsc.c"],
+    hdrs = ["common/mindone/compat.h", "clk_mt6789_disp_dsc/clk-mtk.h", "clk_mt6789_disp_dsc/clk-gate.h"],
+    includes = ["clk_mt6789_disp_dsc", "common"],
+    deps = ["//common/mindone/modules:mindone_headers", "//common/mindone/modules:mindone_dt_bindings", "//common/mindone/modules:mindone_batch_l0_7"],
+)
+ddk_module(
+    name = "pwm_mtk_disp",
+    out = "pwm_mtk_disp.ko",
+    kernel_build = "//common/mindone:mindone",
+    srcs = ["pwm_mtk_disp/pwm_mtk_disp.c"],
+    hdrs = ["common/mindone/compat.h"],
+    includes = ["pwm_mtk_disp", "common"],
+    deps = ["//common/mindone/modules:mindone_headers", "//common/mindone/modules:mindone_dt_bindings"],
+)
+ddk_module(
+    name = "rt4831a_drv",
+    out = "rt4831a_drv.ko",
+    kernel_build = "//common/mindone:mindone",
+    srcs = ["rt4831a_drv/rt4831a_drv.c"],
+    hdrs = ["common/mindone/compat.h", "rt4831a_drv/gate_i2c.h"],
+    includes = ["rt4831a_drv", "common"],
+    deps = ["//common/mindone/modules:mindone_headers", "//common/mindone/modules:mindone_dt_bindings"],
+)

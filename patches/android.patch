@@ -1,0 +1,1167 @@
+--- a/frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java
++++ b/frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java
+@@ -1393,6 +1393,10 @@
+                 // any already posted messages which would have been handled with a delay and
+                 // post a new message without a delay.
+                 mFreezeHandler.removeMessages(SET_FROZEN_PROCESS_MSG, app);
++                mFreezeHandler.removeCallbacksAndMessages(opt);
++                if (app.getSetAdj() >= CACHED_APP_MIN_ADJ && "T811M".equals(android.os.Build.DEVICE)) {
++                    trimBeforeFreezeLSP(app);
++                }
+                 mFreezeHandler.sendMessage(mFreezeHandler.obtainMessage(
+                         SET_FROZEN_PROCESS_MSG, DO_FREEZE, 0, app));
+             }
+@@ -1410,13 +1414,27 @@
+         }
+ 
+         if (app.getSetAdj() >= CACHED_APP_MIN_ADJ) {
+-            final IApplicationThread thread = app.getThread();
+-            if (thread != null) {
+-                try {
+-                    thread.scheduleTrimMemory(TRIM_MEMORY_BACKGROUND);
+-                } catch (RemoteException e) {
+-                    // do nothing
+-                }
++            if ("T811M".equals(android.os.Build.DEVICE) && !force && delayMillis >= 10_000L
++                    && app.getSetProcState() < ActivityManager.PROCESS_STATE_CACHED_EMPTY
++                    && mAm.mAppProfiler.isLastMemoryLevelNormal()) {
++                // BACKGROUND trim destroys HWUI's EGL context even if the freeze is
++                // cancelled on a quick return. Keep the original freeze deadline.
++                final int pid = app.getPid();
++                final long deadline = opt.getEarliestFreezableTime();
++                mFreezeHandler.postDelayed(() -> {
++                    synchronized (mAm) {
++                        synchronized (mProcLock) {
++                            if (opt.isPendingFreeze() && !opt.isFrozen()
++                                    && opt.getEarliestFreezableTime() == deadline
++                                    && app.getPid() == pid && pid > 0
++                                    && app.getSetAdj() >= CACHED_APP_MIN_ADJ) {
++                                trimBeforeFreezeLSP(app);
++                            }
++                        }
++                    }
++                }, opt, 8_000L);
++            } else {
++                trimBeforeFreezeLSP(app);
+             }
+         }
+         reportProcessFreezableChangedLocked(app);
+@@ -1427,6 +1445,17 @@
+         opt.setPendingFreeze(true);
+         if (DEBUG_FREEZER) {
+             Slog.d(TAG_AM, "Async freezing " + app.getPid() + " " + app.processName);
++        }
++    }
++
++    @GuardedBy({"mAm", "mProcLock"})
++    private void trimBeforeFreezeLSP(ProcessRecord app) {
++        final IApplicationThread thread = app.getThread();
++        if (thread != null) {
++            try {
++                thread.scheduleTrimMemory(TRIM_MEMORY_BACKGROUND);
++            } catch (RemoteException ignored) {
++            }
+         }
+     }
+ 
+@@ -1455,6 +1484,7 @@
+         if (opt.isPendingFreeze()) {
+             // Remove pending DO_FREEZE message
+             mFreezeHandler.removeMessages(SET_FROZEN_PROCESS_MSG, app);
++            mFreezeHandler.removeCallbacksAndMessages(opt);
+             opt.setPendingFreeze(false);
+             reportProcessFreezableChangedLocked(app);
+             processFreezableChangeReported = true;
+@@ -1623,6 +1653,7 @@
+             if (opt.isPendingFreeze()) {
+                 // Remove pending DO_FREEZE message
+                 mFreezeHandler.removeMessages(SET_FROZEN_PROCESS_MSG, app);
++                mFreezeHandler.removeCallbacksAndMessages(opt);
+                 opt.setPendingFreeze(false);
+             }
+ 
+@@ -1707,11 +1738,56 @@
+             synchronized (mProcLock) {
+                 // only full-compact if process is cached
+                 if (frozenProc.getSetAdj() >= mCompactThrottleMinOomAdj) {
+-                    compactApp(frozenProc, CompactProfile.FULL, CompactSource.APP, false);
++                    // T811M: keep recent UI pages resident across short switches. The
++                    // freezer and ordinary kernel reclaim still run at the usual time.
++                    if ("T811M".equals(android.os.Build.DEVICE) && mFreezeHandler != null
++                            && frozenProc.getSetProcState()
++                                    < ActivityManager.PROCESS_STATE_CACHED_EMPTY) {
++                        final int pid = frozenProc.getPid();
++                        final long frozenAt = frozenProc.mOptRecord.getFreezeUnfreezeTime();
++                        mFreezeHandler.postDelayed(
++                                () -> compactIfStillFrozen(pid, frozenAt), 50_000L);
++                    } else {
++                        compactApp(frozenProc, CompactProfile.FULL, CompactSource.APP, false);
++                    }
+                 }
+             }
+         }
+         frozenProc.onProcessFrozen();
++    }
++
++    // Read outside mProcLock. A failed read or a stale callback gets no extension.
++    private static boolean deferRecentUiForMemory(long frozenAt) {
++        final long age = android.os.SystemClock.uptimeMillis() - frozenAt;
++        if (age < 50_000L || age >= 100_000L) return false;
++        final long[] kib = new long[1];
++        try {
++            android.os.Process.readProcLines("/proc/meminfo",
++                    new String[]{"MemAvailable:"}, kib);
++        } catch (RuntimeException unavailable) {
++            return false;
++        }
++        return kib[0] >= 1_179_648L;
++    }
++
++    private void compactIfStillFrozen(int pid, long frozenAt) {
++        if (!useCompaction()) return;
++        final boolean canWait = deferRecentUiForMemory(frozenAt);
++        synchronized (mProcLock) {
++            final ProcessRecord proc = mFrozenProcesses.get(pid);
++            if (proc != null && proc.getPid() == pid && proc.mOptRecord.isFrozen()
++                    && proc.mOptRecord.getFreezeUnfreezeTime() == frozenAt
++                    && proc.getSetAdj() >= mCompactThrottleMinOomAdj) {
++                // T811M only enters this path for cached, non-empty frozen processes.
++                // Revalidate the original freeze token on the one delayed retry.
++                if (canWait && proc.getSetAdj() < 950 && proc.hasActivities()
++                        && mFreezeHandler != null && mFreezeHandler.postDelayed(
++                                () -> compactIfStillFrozen(pid, frozenAt), 60_000L)) {
++                    return;
++                }
++                compactApp(proc, CompactProfile.FULL, CompactSource.APP, false);
++            }
++        }
+     }
+ 
+     /**
+--- a/frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java
++++ b/frameworks/base/services/core/java/com/android/server/power/PowerManagerService.java
+@@ -4790,6 +4790,7 @@
+             setPowerModeInternal(MODE_DEVICE_IDLE, mDeviceIdleMode || mLightDeviceIdleMode);
+         }
+         if (enabled) {
++            T811mIdleHttp.schedule(mContext);
+             EventLogTags.writeDeviceIdleOnPhase("power");
+         } else {
+             EventLogTags.writeDeviceIdleOffPhase("power");
+--- /dev/null
++++ b/frameworks/base/services/core/java/com/android/server/power/T811mIdleHttp.java
+@@ -0,0 +1,39 @@
++package com.android.server.power;
++
++import android.content.Context;
++import android.os.PowerManager;
++import android.util.Log;
++import com.android.internal.os.BackgroundThread;
++
++/** One non-waking task per transition into deep idle, only in system_server. */
++final class T811mIdleHttp implements Runnable {
++    private final Context context;
++    private T811mIdleHttp(Context context) { this.context = context; }
++
++    static void schedule(Context context) {
++        if (!"T811M".equals(android.os.Build.DEVICE)) return;
++        BackgroundThread.getHandler().post(new T811mIdleHttp(context));
++    }
++
++    // The platform library's eviction API skips allocated connections under
++    // its own lock. No per-app pools or arbitrary transport sockets are touched.
++    static int trim() throws ReflectiveOperationException {
++        Class<?> c = Class.forName("com.android.okhttp.ConfigAwareConnectionPool");
++        Object pool = c.getMethod("get").invoke(c.getMethod("getInstance").invoke(null));
++        Class<?> type = pool.getClass();
++        int idle = (Integer) type.getMethod("getIdleConnectionCount").invoke(pool);
++        if (idle > 0) type.getMethod("evictAll").invoke(pool);
++        return idle;
++    }
++
++    @Override public void run() {
++        try {
++            PowerManager pm = context.getSystemService(PowerManager.class);
++            if (pm == null || pm.isInteractive() || !pm.isDeviceIdleMode()) return;
++            int count = trim();
++            Log.i("T811mIdleHttp", "idle before trim=" + count);
++        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
++            Log.w("T811mIdleHttp", "unchanged " + unavailable.getClass().getSimpleName());
++        }
++    }
++}
+--- a/frameworks/base/services/core/java/com/android/server/display/LocalDisplayAdapter.java
++++ b/frameworks/base/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+@@ -1914,8 +1914,46 @@
+             }
+         }
+ 
++        private boolean mT811mDimActive;
++
++        // T811M: the lights HAL rounds the bottom 0.5/254 of the linear range
++        // to code 1. Preserve that PWM floor and insert a neutral attenuation
++        // before the next code. Never fake a nits or white point calibration.
++        private static boolean applyT811mFloor(float level, boolean active) {
++            final boolean below = level >= 0f && level < 0.5f / 254f;
++            if (!below && !active) return false;
++            if (!"T811M".equals(android.os.Build.DEVICE)) return false;
++            try {
++                final com.android.server.display.color.DisplayTransformManager transforms =
++                        com.android.server.LocalServices.getService(
++                                com.android.server.display.color.DisplayTransformManager.class);
++                if (transforms == null) return active;
++                float[] matrix = null;
++                if (below) {
++                    final float gain = 0.70f + 0.30f * (float) Math.sqrt(level * 508f);
++                    matrix = new float[] {
++                            gain, 0, 0, 0,
++                            0, gain, 0, 0,
++                            0, 0, gain, 0,
++                            0, 0, 0, 1
++                    };
++                }
++                // Separate from Night Light (100), Extra Dim (250) and inversion (300).
++                transforms.setColorMatrix(90, matrix);
++                return below;
++            } catch (RuntimeException unavailable) {
++                // Do not prevent normal backlight updates. Retry removal if needed.
++                return active;
++            }
++        }
++
+         // Set backlight within min and max backlight values
+         void setBacklight(float sdrBacklight, float sdrNits, float backlight, float nits) {
++            if (mBacklight != null) {
++                mT811mDimActive = applyT811mFloor(
++                        (mUseSurfaceControlBrightness || mForceSurfaceControl) ? -1f : backlight,
++                        mT811mDimActive);
++            }
+             if (mUseSurfaceControlBrightness || mForceSurfaceControl) {
+                 if (BrightnessSynchronizer.floatEquals(
+                         sdrBacklight, PowerManager.BRIGHTNESS_INVALID_FLOAT)) {
+--- a/frameworks/base/apex/jobscheduler/service/java/com/android/server/AnyMotionDetector.java
++++ b/frameworks/base/apex/jobscheduler/service/java/com/android/server/AnyMotionDetector.java
+@@ -17,6 +17,10 @@
+ package com.android.server;
+ 
+ import android.annotation.Nullable;
++import android.app.ActivityThread;
++import android.app.AlarmManager;
++import android.app.Application;
++import android.os.Build;
+ import android.hardware.Sensor;
+ import android.hardware.SensorEvent;
+ import android.hardware.SensorEventListener;
+@@ -127,6 +131,62 @@
+     private final RunningSignalStats mRunningStats;
+ 
+     private final DeviceIdleCallback mCallback;
++
++    // DeviceIdleController still checks acceleration on T811M with significant motion.
++    // Only the first inter-sample gap is eligible. Keep the stock windows,
++    // energy and angle tests and the original elapsed-time watchdog budget.
++    @GuardedBy("mLock") private AlarmManager mGapManager;
++    @GuardedBy("mLock") private GapAlarm mGapAlarm;
++    @GuardedBy("mLock") private long mCheckDeadline;
++    @GuardedBy("mLock") private boolean mTriedGap;
++
++    private final class GapAlarm implements AlarmManager.OnAlarmListener {
++        @Override
++        public void onAlarm() {
++            synchronized (mLock) {
++                if (mGapAlarm != this || mState != STATE_ACTIVE) return;
++                mGapAlarm = null;
++                mGapManager = null;
++                long left = mCheckDeadline - SystemClock.elapsedRealtime();
++                if (left <= 0) {
++                    stop();
++                    return;
++                }
++                mWakeLock.acquire();
++                mHandler.removeCallbacks(mWakelockTimeout);
++                mWakelockTimeoutIsActive = true;
++                mHandler.sendMessageDelayed(Message.obtain(mHandler, mWakelockTimeout), left);
++                startOrientationMeasurementLocked();
++            }
++        }
++    }
++
++    @GuardedBy("mLock")
++    private boolean scheduleGapLocked() {
++        if (mTriedGap || !"T811M".equals(Build.DEVICE) || mCurrentGravityVector == null
++                || !mWakeLock.isHeld()) return false;
++        mTriedGap = true;
++        final long when = SystemClock.elapsedRealtime() + ORIENTATION_MEASUREMENT_INTERVAL_MILLIS;
++        if (when + ACCELEROMETER_DATA_TIMEOUT_MILLIS >= mCheckDeadline) return false;
++        try {
++            Application context = ActivityThread.currentApplication();
++            if (context == null) return false;
++            mGapManager = context.getSystemService(AlarmManager.class);
++            if (mGapManager == null) return false;
++            mGapAlarm = new GapAlarm();
++            mGapManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, when,
++                    "T811M.MotionGap", mGapAlarm, mHandler);
++        } catch (RuntimeException failed) {
++            mGapManager = null;
++            mGapAlarm = null;
++            Slog.w(TAG, "Falling back to handler for motion check", failed);
++            return false;
++        }
++        // Retain the handler watchdog as a fallback if delivery fails.
++        mWakeLock.release();
++        return true;
++    }
++
+ 
+     public AnyMotionDetector(PowerManager pm, Handler handler, SensorManager sm,
+             DeviceIdleCallback callback, float thresholdAngle) {
+@@ -173,6 +233,8 @@
+                 }
+                 mCurrentGravityVector = null;
+                 mPreviousGravityVector = null;
++                mTriedGap = false;
++                mCheckDeadline = SystemClock.elapsedRealtime() + WAKELOCK_TIMEOUT_MILLIS;
+                 mWakeLock.acquire();
+                 Message wakelockTimeoutMsg = Message.obtain(mHandler, mWakelockTimeout);
+                 mHandler.sendMessageDelayed(wakelockTimeoutMsg, WAKELOCK_TIMEOUT_MILLIS);
+@@ -190,6 +252,19 @@
+             }
+             mHandler.removeCallbacks(mMeasurementTimeout);
+             mHandler.removeCallbacks(mSensorRestart);
++            mHandler.removeCallbacks(mWakelockTimeout);
++            mWakelockTimeoutIsActive = false;
++            if (mGapAlarm != null) {
++                final GapAlarm alarm = mGapAlarm;
++                final AlarmManager manager = mGapManager;
++                mGapAlarm = null;
++                mGapManager = null;
++                try {
++                    manager.cancel(alarm);
++                } catch (RuntimeException failed) {
++                    Slog.w(TAG, "Motion alarm already detached", failed);
++                }
++            }
+             mMeasurementTimeoutIsActive = false;
+             mSensorRestartIsActive = false;
+             if (mMeasurementInProgress) {
+@@ -267,6 +342,7 @@
+                 if (DEBUG) Slog.d(TAG, "stopOrientationMeasurementLocked(): another measurement" +
+                         " scheduled in " + ORIENTATION_MEASUREMENT_INTERVAL_MILLIS +
+                         " milliseconds.");
++                if (scheduleGapLocked()) return status;
+                 Message msg = Message.obtain(mHandler, mSensorRestart);
+                 mHandler.sendMessageDelayed(msg, ORIENTATION_MEASUREMENT_INTERVAL_MILLIS);
+                 mSensorRestartIsActive = true;
+--- a/frameworks/base/packages/SystemUI/src/com/android/systemui/keyguard/ui/binder/KeyguardSettingsViewBinder.kt
++++ b/frameworks/base/packages/SystemUI/src/com/android/systemui/keyguard/ui/binder/KeyguardSettingsViewBinder.kt
+@@ -34,6 +34,7 @@
+ import com.android.systemui.animation.ActivityTransitionAnimator
+ import com.android.systemui.common.ui.binder.IconViewBinder
+ import com.android.systemui.common.ui.binder.TextViewBinder
++import com.android.systemui.dynamiccolors.R as DynamicColorsR
+ import com.android.systemui.keyguard.ui.viewmodel.KeyguardRootViewModel
+ import com.android.systemui.keyguard.ui.viewmodel.KeyguardSettingsMenuViewModel
+ import com.android.systemui.keyguard.ui.viewmodel.KeyguardTouchHandlingViewModel
+@@ -57,8 +58,8 @@
+      */
+     private fun applyThemeColors(view: View) {
+         val context = view.context
+-        val background = context.getColor(R.color.materialColorSecondaryFixed)
+-        val foreground = context.getColor(R.color.materialColorOnSecondaryFixed)
++        val background = context.getColor(DynamicColorsR.color.materialColorSecondaryFixed)
++        val foreground = context.getColor(DynamicColorsR.color.materialColorOnSecondaryFixed)
+         (view.background?.mutate() as? RippleDrawable)?.let { ripple ->
+             for (i in 0 until ripple.numberOfLayers) {
+                 if (ripple.getId(i) == android.R.id.mask) continue
+--- a/frameworks/base/core/java/android/view/Choreographer.java
++++ b/frameworks/base/core/java/android/view/Choreographer.java
+@@ -224,13 +224,21 @@
+             publicAlternatives = "Use {@link android.view.Display#getRefreshRate} instead")
+     @Deprecated
+     private long mFrameIntervalNanos;
+-    private long mLastFrameIntervalNanos;
++    // Read on the buffer release thread as well as the UI thread.
++    private volatile long mLastFrameIntervalNanos;
+ 
+     private int mFPSDivisor = 1;
+     private final DisplayEventReceiver.VsyncEventData mLastVsyncEventData =
+             new DisplayEventReceiver.VsyncEventData();
+     private final FrameData mFrameData = new FrameData();
+     private volatile boolean mInDoFrameCallback = false;
++
++    // The cp2a build freezes both upstream flags off. On T811M a second
++    // missed latch during one drag can otherwise add a full refresh period
++    // until the next idle. Always enable the cumulative guard with recovery.
++    private static final boolean BOUNDED_MULTI_RECOVERY =
++            "T811M".equals(SystemProperties.get("ro.product.device"))
++            && SystemProperties.getBoolean("debug.choreographer.multi_recovery", true);
+ 
+     private static class BufferStuffingState {
+         enum RecoveryAction {
+@@ -246,6 +254,32 @@
+         // on dequeuing a buffer. When buffer stuffing recovery begins, this is reset
+         // since the scheduled frame delay reduces the number of queued buffers.
+         public AtomicBoolean isStuffed = new AtomicBoolean(false);
++
++        // Render-thread callbacks only. At 60 Hz a queued buffer can cause a
++        // steady ~6 ms wait, below the half-period trigger. Require three
++        // separate frame-sized steps, never accumulate across an idle gap,
++        // and allow two frames for a requested recovery to drain the queue.
++        private long mPreviousWait;
++        private long mRecoveryRequested;
++        private int mWaitStreak;
++
++        synchronized boolean shouldRecover(long duration, long period) {
++            final long now = System.nanoTime();
++            if (duration <= period / 4 || now - mRecoveryRequested < 2 * period) {
++                mWaitStreak = 0;
++                return false;
++            }
++            final long gap = now - mPreviousWait;
++            mPreviousWait = now;
++            mWaitStreak = gap >= period / 2 && gap <= period * 3 / 2
++                    ? mWaitStreak + 1 : 1;
++            if (duration <= period / 2 && mWaitStreak < 3) {
++                return false;
++            }
++            mWaitStreak = 0;
++            mRecoveryRequested = now;
++            return true;
++        }
+ 
+         // Whether buffer stuffing recovery has begun. Recovery can only end
+         // when events are idle.
+@@ -272,14 +306,34 @@
+             isRecovering = false;
+             numberWaitsForNextVsync = 0;
+             accumulatedDelayNanos = 0;
+-        }
+-
+-        public boolean maxDelayReached() {
+-            return accumulatedDelayNanos >= MAX_BUFFER_STUFFING_DELAY_NS;
++            mLastBatchNanos = 0;
++            mLastDrainNanos = 0;
++        }
++
++        // A long stream can exhaust the animation budget. Only a recent batch
++        // and another measured stall may request one more drain per second.
++        private long mLastBatchNanos;
++        private long mLastDrainNanos;
++
++        boolean maxDelayReached(long frameTimeNanos) {
++            if (accumulatedDelayNanos < MAX_BUFFER_STUFFING_DELAY_NS) {
++                return false;
++            }
++            final long age = frameTimeNanos - mLastBatchNanos;
++            return !BOUNDED_MULTI_RECOVERY || mLastBatchNanos == 0
++                    || age < 0 || age > 50_000_000L
++                    || frameTimeNanos - mLastDrainNanos < 1_000_000_000L;
+         }
+     }
+ 
+     private final BufferStuffingState mBufferStuffingState = new BufferStuffingState();
++
++    // Called from the input phase on the Choreographer thread.
++    void onBatchedInputConsumed(long frameTimeNanos) {
++        if (BOUNDED_MULTI_RECOVERY) {
++            mBufferStuffingState.mLastBatchNanos = frameTimeNanos;
++        }
++    }
+ 
+     /**
+      * Set flag to indicate that client is blocked waiting for buffer release and
+@@ -288,7 +342,12 @@
+      * @hide
+      */
+     public void onWaitForBufferRelease(long durationNanos) {
+-        if (durationNanos > mLastFrameIntervalNanos / 2) {
++        final long interval = mLastFrameIntervalNanos;
++        if (BOUNDED_MULTI_RECOVERY && interval > 0) {
++            if (mBufferStuffingState.shouldRecover(durationNanos, interval)) {
++                mBufferStuffingState.isStuffed.set(true);
++            }
++        } else if (durationNanos > interval / 2) {
+             mBufferStuffingState.isStuffed.set(true);
+         }
+     }
+@@ -993,7 +1052,7 @@
+         // Multi-recovery allows the app to recover from stuffing multiple times within
+         // the same animation. Without multi-recovery, only 1 attempt at recovering from
+         // stuffing is attempted when it is first detected in an animation.
+-        if (bufferStuffingMultiRecovery()) {
++        if (BOUNDED_MULTI_RECOVERY || bufferStuffingMultiRecovery()) {
+             // Canned animations can recover from buffer stuffing whenever the
+             // client is blocked on dequeueBuffer.
+             if (mBufferStuffingState.isStuffed.getAndSet(false)) {
+@@ -1007,7 +1066,8 @@
+                     mBufferStuffingState.isRecovering = true;
+                 }
+ 
+-                if (bufferStuffingRecoveryThreshold() && mBufferStuffingState.maxDelayReached()) {
++                if ((BOUNDED_MULTI_RECOVERY || bufferStuffingRecoveryThreshold())
++                        && mBufferStuffingState.maxDelayReached(frameTimeNanos)) {
+                     Trace.instant(Trace.TRACE_TAG_VIEW,
+                             "buffer stuffed - max recovery delay reached");
+                 } else {
+@@ -1097,6 +1157,7 @@
+                 // Intentional frame delay to help reduce queued buffer count.
+                 mBufferStuffingState.numberWaitsForNextVsync++;
+                 mBufferStuffingState.accumulatedDelayNanos += frameIntervalNanos;
++                mBufferStuffingState.mLastDrainNanos = frameTimeNanos;
+                 scheduleVsyncLocked();
+                 return;
+             default:
+--- a/frameworks/base/core/java/android/view/ViewRootImpl.java
++++ b/frameworks/base/core/java/android/view/ViewRootImpl.java
+@@ -11545,7 +11545,15 @@
+             Trace.traceBegin(TRACE_TAG_VIEW, mTag);
+             try {
+                 mConsumeBatchedInputScheduled = false;
+-                if (doConsumeBatchedInput(frameData.getFrameTimeNanos())) {
++                // T811M: recovery may offset the animation timeline by one vsync.
++                // Keep batching and prediction on the actual frame clock so motion
++                // does not keep sampling the preceding frame after the queue drains.
++                final long animationTime = frameData.getFrameTimeNanos();
++                final long inputTime = "T811M".equals(android.os.Build.DEVICE)
++                        ? Math.max(animationTime, mChoreographer.getLastFrameTimeNanos())
++                        : animationTime;
++                if (doConsumeBatchedInput(inputTime)) {
++                    mChoreographer.onBatchedInputConsumed(inputTime);
+                     // If we consumed a batch here, we want to go ahead and schedule the
+                     // consumption of batched input events on the next frame. Otherwise, we would
+                     // wait until we have more input events pending and might get starved by other
+--- a/frameworks/native/cmds/atrace/atrace.rc
++++ b/frameworks/native/cmds/atrace/atrace.rc
+@@ -571,3 +571,24 @@
+     user root
+     disabled
+     oneshot
++
++# T811M hardware counters. Keep the event switches limited to the probes group and SELinux.
++on late-init
++    chown root nobody /sys/kernel/tracing/events/t811m/memory_sample/enable
++    chmod 0660 /sys/kernel/tracing/events/t811m/memory_sample/enable
++    chown root nobody /sys/kernel/tracing/events/ufs/ufshcd_clk_gating/enable
++    chmod 0660 /sys/kernel/tracing/events/ufs/ufshcd_clk_gating/enable
++    chown root nobody /sys/kernel/tracing/events/ufs/ufshcd_clk_scaling/enable
++    chmod 0660 /sys/kernel/tracing/events/ufs/ufshcd_clk_scaling/enable
++    chown root nobody /sys/kernel/tracing/events/ufs/ufshcd_profile_clk_gating/enable
++    chmod 0660 /sys/kernel/tracing/events/ufs/ufshcd_profile_clk_gating/enable
++    chown root nobody /sys/kernel/tracing/events/ufs/ufshcd_profile_clk_scaling/enable
++    chmod 0660 /sys/kernel/tracing/events/ufs/ufshcd_profile_clk_scaling/enable
++    chown root nobody /sys/kernel/tracing/events/ufs/ufshcd_profile_hibern8/enable
++    chmod 0660 /sys/kernel/tracing/events/ufs/ufshcd_profile_hibern8/enable
++    chown root nobody /sys/kernel/tracing/events/ufs_mtk/ufs_mtk_clk_scale/enable
++    chmod 0660 /sys/kernel/tracing/events/ufs_mtk/ufs_mtk_clk_scale/enable
++    chown root nobody /sys/kernel/tracing/events/interconnect/icc_set_bw/enable
++    chmod 0660 /sys/kernel/tracing/events/interconnect/icc_set_bw/enable
++    chown root nobody /sys/kernel/tracing/events/interconnect/icc_set_bw_end/enable
++    chmod 0660 /sys/kernel/tracing/events/interconnect/icc_set_bw_end/enable
+--- a/frameworks/native/services/surfaceflinger/Scheduler/VsyncModulator.cpp
++++ b/frameworks/native/services/surfaceflinger/Scheduler/VsyncModulator.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "VsyncModulator.h"
+ 
++#include <android-base/properties.h>
+ #include <android/gui/EarlyWakeupInfo.h>
+ #include <common/FlagManager.h>
+ #include <common/trace.h>
+@@ -123,8 +124,26 @@
+     return updateVsyncConfig();
+ }
+ 
+-VsyncModulator::VsyncConfigOpt VsyncModulator::onDisplayRefresh(bool usedGpuComposition) {
++VsyncModulator::VsyncConfigOpt VsyncModulator::onDisplayRefresh(bool usedGpuComposition,
++                                                               bool timedVideo,
++                                                               bool lowRateVideo) {
+     bool updateOffsetsNeeded = false;
++    // Sample the bounded diagnostic override only on entering paced HWC
++    // playback. A missing video buffer restores the stock budget immediately.
++    const int oldLead = mVideoLeadUs.load();
++    if (timedVideo != (oldLead != 0) || (timedVideo && lowRateVideo != mLowRateVideo)) {
++        mLowRateVideo.store(timedVideo && lowRateVideo);
++        const int kDefaultUs = lowRateVideo ? 13500 : 15000;
++        int lead = 0;
++        if (timedVideo) {
++            lead = android::base::GetIntProperty<int>("debug.sf.t811m.video_us", kDefaultUs);
++            if (lead < 10500 || (lead > 15900 && lead != 17700)) lead = kDefaultUs;
++        }
++        mVideoLeadUs.store(lead);
++        SFTRACE_INT("T811M video lead us", lead);
++        SFTRACE_INT("T811M video low cadence", timedVideo && lowRateVideo);
++        updateOffsetsNeeded = true;
++    }
+ 
+     if (mEarlyTransactionStartTime.load() + MIN_EARLY_TRANSACTION_TIME <=
+         mLastTransactionCommitTime.load()) {
+@@ -151,6 +170,13 @@
+ }
+ 
+ auto VsyncModulator::getNextVsyncConfigType() const -> VsyncConfigType {
++    // T811M: a task transition can need client composition while the early
++    // transaction is active. Use the existing GPU budget and two-frame
++    // hysteresis in that overlap. Leave refresh-rate changes alone.
++    static const bool t811mClient = android::base::GetProperty("ro.product.device", "") == "T811M";
++    if (t811mClient && !mRefreshRateChangePending && mEarlyGpuFrames > 0) {
++        return VsyncConfigType::EarlyGpu;
++    }
+     // Early offsets are used if we're in the middle of a refresh rate
+     // change, or if we recently begin a transaction.
+     if (!mEarlyWakeupRequests.empty() || mTransactionSchedule == Schedule::EarlyEnd ||
+@@ -183,6 +209,38 @@
+ VsyncConfig VsyncModulator::updateVsyncConfigLocked() {
+     auto [config, currentType] = getNextVsyncConfig();
+     mVsyncConfig = config;
++    const int lead = mVideoLeadUs.load();
++    if (lead > 10500 && currentType == VsyncConfigType::Late &&
++        config.sfWorkDuration == 10500us && config.appWorkDuration == 22200us) {
++        // Keep app phase and the sum of both work durations unchanged. Do
++        // not change fence handling, GPU composition or early transactions.
++        const auto delta = std::chrono::microseconds(lead) - config.sfWorkDuration;
++        mVsyncConfig.sfWorkDuration += delta;
++        mVsyncConfig.appWorkDuration -= delta;
++        mVsyncConfig.sfOffset -= delta.count();
++    }
++
++    // T811M only. The application phase and all fences remain unchanged.
++    static const bool isT811m = android::base::GetProperty("ro.product.device", "") == "T811M";
++    if (isT811m && currentType == VsyncConfigType::Late) mT811mCalibrated = false;
++    if (isT811m && !mRefreshRateChangePending && currentType != VsyncConfigType::Late) {
++        if (!mT811mCalibrated) {
++            const int gpu = android::base::GetIntProperty<int>("debug.sf.t811m.gpu_us", 17700);
++            const int early = android::base::GetIntProperty<int>("debug.sf.t811m.early_us", 11500);
++            mT811mGpuUs = (gpu >= 14500 && gpu <= 17700) ? gpu : 17700;
++            mT811mEarlyUs = (early >= 10000 && early <= 13300) ? early : 11500;
++            mT811mCalibrated = true;
++        }
++        const bool gpu = currentType == VsyncConfigType::EarlyGpu;
++        if (config.sfWorkDuration == (gpu ? 17700us : 11500us) &&
++            config.appWorkDuration == (gpu ? 15000us : 21200us)) {
++            const auto delta = std::chrono::microseconds(gpu ? mT811mGpuUs : mT811mEarlyUs) -
++                    config.sfWorkDuration;
++            mVsyncConfig.sfWorkDuration += delta;
++            mVsyncConfig.appWorkDuration -= delta;
++            mVsyncConfig.sfOffset -= delta.count();
++        }
++    }
+ 
+     // Trace config type
+     SFTRACE_INT("Vsync-Early", currentType == VsyncConfigType::Early);
+--- a/frameworks/native/services/surfaceflinger/Scheduler/VsyncModulator.h
++++ b/frameworks/native/services/surfaceflinger/Scheduler/VsyncModulator.h
+@@ -77,7 +77,8 @@
+     // This way we can move out of early offsets if no longer necessary.
+     [[nodiscard]] VsyncConfigOpt onRefreshRateChangeCompleted();
+ 
+-    [[nodiscard]] VsyncConfigOpt onDisplayRefresh(bool usedGpuComposition);
++    [[nodiscard]] VsyncConfigOpt onDisplayRefresh(bool usedGpuComposition, bool timedVideo = false,
++                                                     bool lowRateVideo = false);
+ 
+     void dump(std::string& result) const EXCLUDES(mMutex);
+ 
+@@ -107,6 +108,11 @@
+ 
+     std::atomic<int> mEarlyTransactionFrames = 0;
+     std::atomic<int> mEarlyGpuFrames = 0;
++    std::atomic<int> mVideoLeadUs = 0;
++    std::atomic<bool> mLowRateVideo = false;
++    int mT811mGpuUs GUARDED_BY(mMutex) = 17700;
++    int mT811mEarlyUs GUARDED_BY(mMutex) = 11500;
++    bool mT811mCalibrated GUARDED_BY(mMutex) = false;
+     std::atomic<TimePoint> mEarlyTransactionStartTime = TimePoint();
+     std::atomic<TimePoint> mLastTransactionCommitTime = TimePoint();
+ 
+--- a/frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/frameworks/native/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -3618,7 +3618,70 @@
+     // TODO(b/160583065): Enable skip validation when SF caches all client composition layers.
+     const bool hasGpuUseOrReuse =
+             coverage.any(CompositionCoverage::Gpu | CompositionCoverage::GpuReuse);
+-    mScheduler->modulateVsync({}, &VsyncModulator::onDisplayRefresh, hasGpuUseOrReuse);
++    // On this tablet an explicit video timestamp and a YUV buffer identify a
++    // paced output. Never infer playback from app identity or screen size.
++    static const bool t811mDisplay =
++            android::base::GetProperty("ro.product.device", "") == "T811M";
++    bool timedVideo = false;
++    bool lowRateVideo = false;
++    if (t811mDisplay && !hasGpuUseOrReuse) {
++        for (const auto& entry : mLayersWithQueuedFrames) {
++            const auto& layer = entry.first;
++            if (layer->getDrawingState().isAutoTimestamp) continue;
++            const auto buffer = layer->getBuffer();
++            if (!buffer || (buffer->getUsage() & GRALLOC_USAGE_HW_CAMERA_WRITE)) continue;
++            // Formats observed on this board with AVC/VP9 and HEVC Main10.
++            constexpr int kMtkVideo420 = 0x7f000001;
++            constexpr int kMtkVideoMain10 = 0x7f000005;
++            const int format = static_cast<int>(buffer->getPixelFormat());
++            using Format = aidl::android::hardware::graphics::common::PixelFormat;
++            if (format == kMtkVideo420 || format == kMtkVideoMain10 ||
++                format == static_cast<int>(Format::YV12) ||
++                format == static_cast<int>(Format::YCBCR_420_888) ||
++                format == static_cast<int>(Format::YCBCR_P010)) {
++                timedVideo = true;
++                // Compare producer timestamps, never delivered FPS. A skipped or
++                // replaced buffer invalidates the history. Average six consecutive
++                // intervals to tolerate cadence quantization on this 60 Hz panel.
++                struct T811mCadence {
++                    int32_t lastId = -1;
++                    uint64_t lastNumber = 0;
++                    int64_t lastPts = 0;
++                    int64_t window[6] = {};
++                    int64_t total = 0;
++                    int next = 0;
++                    int count = 0;
++
++                    bool observe(int32_t id, int64_t pts, uint64_t number) {
++                        const bool continuous = id == lastId && number > lastNumber &&
++                                number - lastNumber == 1 && lastPts > 0 && pts > lastPts;
++                        const int64_t dt = continuous ? pts - lastPts : 0;
++                        lastId = id;
++                        lastPts = pts;
++                        lastNumber = number;
++                        if (dt < 12000000 || dt > 55000000) {
++                            count = next = 0;
++                            total = 0;
++                            return false;
++                        }
++                        if (count == 6) total -= window[next];
++                        else ++count;
++                        window[next] = dt;
++                        total += dt;
++                        next = (next + 1) % 6;
++                        return count == 6 && total >= 162000000 && total <= 282000000;
++                    }
++                };
++                static T811mCadence cadence;
++                const auto& state = layer->getDrawingState();
++                lowRateVideo = cadence.observe(layer->getSequence(), state.desiredPresentTime,
++                                               state.frameNumber);
++                break;
++            }
++        }
++    }
++    mScheduler->modulateVsync({}, &VsyncModulator::onDisplayRefresh, hasGpuUseOrReuse,
++                              timedVideo, lowRateVideo);
+ 
+     mLayersWithQueuedFrames.clear();
+     doActiveLayersTracingIfNeeded(true, mVisibleRegionsDirty, pacesetterTarget.frameBeginTime(),
+--- a/packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragment.java
++++ b/packages/apps/Settings/src/com/android/settings/dashboard/DashboardFragment.java
+@@ -634,15 +634,20 @@
+ 
+         // Wait for pending observers to update UI.
+         if (!pendingObservers.isEmpty()) {
+-            final CountDownLatch mainLatch = new CountDownLatch(1);
+-            new Thread(() -> {
+-                pendingObservers.forEach(observer ->
+-                        awaitObserverLatch(observer.getCountDownLatch()));
+-                mainLatch.countDown();
+-            }).start();
+-            Log.d(tag, "Start waiting observers");
+-            awaitObserverLatch(mainLatch);
+-            Log.d(tag, "Stop waiting observers");
++            // The homepage refreshes on hot resume. updateUi() consumes a ready
++            // result or delegates a later post() to the main looper under the
++            // same observer lock. Do not block the first idle callback here.
++            if (!(this instanceof com.android.settings.homepage.TopLevelSettings)) {
++                final CountDownLatch mainLatch = new CountDownLatch(1);
++                new Thread(() -> {
++                    pendingObservers.forEach(observer ->
++                            awaitObserverLatch(observer.getCountDownLatch()));
++                    mainLatch.countDown();
++                }).start();
++                Log.d(tag, "Start waiting observers");
++                awaitObserverLatch(mainLatch);
++                Log.d(tag, "Stop waiting observers");
++            }
+             pendingObservers.forEach(DynamicDataObserver::updateUi);
+         }
+     }
+--- a/packages/apps/Settings/src/com/android/settings/deviceinfo/TopLevelStoragePreferenceController.java
++++ b/packages/apps/Settings/src/com/android/settings/deviceinfo/TopLevelStoragePreferenceController.java
+@@ -37,7 +37,42 @@
+ import java.text.NumberFormat;
+ import java.util.concurrent.Future;
+ 
+-public class TopLevelStoragePreferenceController extends BasePreferenceController {
++public class TopLevelStoragePreferenceController extends BasePreferenceController
++        implements androidx.lifecycle.LifecycleEventObserver, Runnable {
++    // Only a recent successful result on this controller can defer another
++    // storage scan. Keep the existing text until it is time to refresh.
++    private long mLastResult;
++    private Preference mPending;
++    private android.os.Handler mRefreshHandler;
++
++    private void markResult(long total) {
++        mLastResult = total > 0 ? android.os.SystemClock.elapsedRealtime() : 0;
++    }
++
++    private void cancelRefresh() {
++        if (mRefreshHandler != null) {
++            mRefreshHandler.removeCallbacks(this);
++        }
++        mPending = null;
++    }
++
++    @Override
++    public void onStateChanged(androidx.lifecycle.LifecycleOwner owner,
++            androidx.lifecycle.Lifecycle.Event event) {
++        if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
++            cancelRefresh();
++        }
++    }
++
++    @Override
++    public void run() {
++        Preference pending = mPending;
++        mPending = null;
++        if (pending != null) {
++            refreshSummaryThread(pending);
++        }
++    }
++
+ 
+     private final StorageManager mStorageManager;
+     private final StorageManagerVolumeProvider mStorageManagerVolumeProvider;
+@@ -59,6 +94,18 @@
+             return;
+         }
+ 
++        cancelRefresh();
++        if (mLastResult > 0 && android.os.SystemClock.elapsedRealtime() - mLastResult < 10000
++                && !android.text.TextUtils.isEmpty(preference.getSummary())) {
++            if (mRefreshHandler == null) {
++                mRefreshHandler = new android.os.Handler(android.os.Looper.getMainLooper());
++            }
++            mPending = preference;
++            if (mRefreshHandler.postDelayed(this, 1500)) {
++                return;
++            }
++            cancelRefresh();
++        }
+         refreshSummaryThread(preference);
+     }
+ 
+@@ -80,6 +127,7 @@
+             long usedBytes = info.totalBytes - info.freeBytes;
+             storageCacheHelper.cacheUsedSize(usedBytes);
+             ThreadUtils.postOnMainThread(() -> {
++                markResult(info.totalBytes);
+                 preference.setSummary(
+                         getSummary(usedBytes, info.totalBytes));
+             });
+--- a/packages/apps/Settings/src/com/android/settings/homepage/TopLevelHighlightMixin.java
++++ b/packages/apps/Settings/src/com/android/settings/homepage/TopLevelHighlightMixin.java
+@@ -151,6 +151,12 @@
+         return mCurrentKey;
+     }
+ 
++    boolean canRefreshDefault(String menuKey) {
++        return mDialog == null && mHiddenKey == null && mTopLevelAdapter != null
++                && !TextUtils.isEmpty(mCurrentKey)
++                && mCurrentKey.equals(HighlightableMenu.lookupPreferenceKey(menuKey));
++    }
++
+     void highlightPreferenceIfNeeded() {
+         if (mTopLevelAdapter != null) {
+             mTopLevelAdapter.requestHighlight();
+--- a/packages/apps/Settings/src/com/android/settings/homepage/TopLevelSettings.java
++++ b/packages/apps/Settings/src/com/android/settings/homepage/TopLevelSettings.java
+@@ -193,6 +193,15 @@
+     }
+ 
+     void setDefaultHighlightIfNeeded() {
++        // Empty split callbacks are replayed on each start. If the desired
++        // menu key is already active, the task count cannot change it.
++        if (isAdded() && mHighlightMixin != null && mHighlightMixin.canRefreshDefault(
++                getString(SettingsHomepageActivity.DEFAULT_HIGHLIGHT_MENU_KEY))) {
++            if (!isActivityEmbedded()) {
++                mHighlightMixin.highlightPreferenceIfNeeded();
++            }
++            return;
++        }
+         if (isOnlyOneActivityInTask() && !isActivityEmbedded()) {
+             // Set default highlight menu key for 1-pane homepage since it will show the placeholder
+             // page once changing back to 2-pane.
+--- a/packages/apps/Settings/src/com/android/settings/homepage/SettingsHomepageActivity.java
++++ b/packages/apps/Settings/src/com/android/settings/homepage/SettingsHomepageActivity.java
+@@ -45,6 +45,7 @@
+ import android.view.View;
+ import android.view.Window;
+ import android.view.WindowManager;
++import android.view.ViewGroup;
+ import android.widget.FrameLayout;
+ 
+ import androidx.annotation.VisibleForTesting;
+@@ -269,6 +270,7 @@
+         getLifecycle().addObserver(mCategoryMixin);
+ 
+         final String highlightMenuKey = getHighlightMenuKey();
++        boolean hasContextualCards = false;
+         // Only allow features on high ram devices.
+         if (!getSystemService(ActivityManager.class).isLowRamDevice()) {
+             final boolean scrollNeeded = mIsEmbeddingActivityEnabled
+@@ -276,10 +278,18 @@
+             showSuggestionFragment(scrollNeeded);
+             if (!Flags.updatedSuggestionCardAosp()
+                     && FeatureFlagUtils.isEnabled(this, FeatureFlags.CONTEXTUAL_HOME)) {
++                hasContextualCards = true;
+                 showFragment(() -> new ContextualCardsFragment(), R.id.contextual_cards_content);
+                 ((FrameLayout) findViewById(R.id.main_content))
+                         .getLayoutTransition().enableTransitionType(LayoutTransition.CHANGING);
+             }
++        }
++        // With no extra content let the list own the viewport, including
++        // accessibility and scroll capture. Preserve the stock container
++        // whenever header fragments may appear or change size.
++        if ("T811M".equals(android.os.Build.DEVICE) && mSuggestionView == null
++                && !hasContextualCards) {
++            useBoundedHomepageList();
+         }
+         mMainFragment = showFragment(() -> {
+             final TopLevelSettings fragment = new TopLevelSettings();
+@@ -732,6 +742,23 @@
+         mMainFragment.reloadHighlightMenuKey();
+     }
+ 
++    private void useBoundedHomepageList() {
++        final ViewGroup scroller = findViewById(R.id.main_content_scrollable_container);
++        if (scroller == null || scroller.getChildCount() != 1) {
++            return;
++        }
++        final ViewGroup parent = (ViewGroup) scroller.getParent();
++        final View content = scroller.getChildAt(0);
++        final int index = parent.indexOfChild(scroller);
++        final FrameLayout viewport = new FrameLayout(this);
++        viewport.setId(scroller.getId());
++        scroller.removeView(content);
++        parent.removeViewAt(index);
++        content.getLayoutParams().height = ViewGroup.LayoutParams.MATCH_PARENT;
++        viewport.addView(content);
++        parent.addView(viewport, index, scroller.getLayoutParams());
++    }
++
+     private void initHomepageContainer() {
+         // Force scroll capture to select the NestedScrollView, instead of the non-scrollable
+         // RecyclerView which is contained inside it with no height constraint.
+--- a/packages/apps/Updater/app/src/main/java/org/evolution/updater/controller/ABUpdateInstaller.java
++++ b/packages/apps/Updater/app/src/main/java/org/evolution/updater/controller/ABUpdateInstaller.java
+@@ -106,9 +106,10 @@
+             if (errorCode != UpdateEngine.ErrorCodeConstants.SUCCESS) {
+                 installationDone(false);
+                 Update update = mUpdaterController.getUpdate(mDownloadId);
++                if (update == null) return;
+                 mUpdaterController.setUpdate(mDownloadId, update.toBuilder()
+                         .setInstallProgress(0)
+-                        .setStatus(UpdateStatus.INSTALLATION_FAILED)
++                        .setStatus(CancelRequest.result(errorCode))
+                         .build());
+                 mUpdaterController.notifyUpdateChange(mDownloadId);
+             }
+@@ -329,14 +330,7 @@
+             return;
+         }
+ 
+-        mUpdateEngine.cancel();
+-        installationDone(false);
+-
+-        Update update = mUpdaterController.getUpdate(mDownloadId);
+-        mUpdaterController.setUpdate(mDownloadId,
+-                update.withStatus(UpdateStatus.INSTALLATION_CANCELLED));
+-        mUpdaterController.notifyUpdateChange(mDownloadId);
+-
++        CancelRequest.submit(mUpdateEngine);
+     }
+ 
+     public void suspend() {
+--- /dev/null
++++ b/packages/apps/Updater/app/src/main/java/org/evolution/updater/controller/CancelRequest.java
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: Apache-2.0
++package org.evolution.updater.controller;
++
++import android.os.SystemClock;
++import android.os.UpdateEngine;
++import android.util.Log;
++import java.util.concurrent.atomic.AtomicBoolean;
++import org.evolution.updater.data.UpdateStatus;
++
++/** Only the update_engine completion callback commits a terminal UI state. */
++final class CancelRequest implements Runnable {
++    private static final String TAG = "UpdaterCancel";
++    private static final AtomicBoolean pending = new AtomicBoolean();
++    private final UpdateEngine engine;
++
++    private CancelRequest(UpdateEngine engine) {
++        this.engine = engine;
++    }
++
++    static void submit(UpdateEngine engine) {
++        if (!pending.compareAndSet(false, true)) return;
++        try {
++            new Thread(new CancelRequest(engine), TAG).start();
++        } catch (RuntimeException e) {
++            pending.set(false);
++            Log.e(TAG, "Cannot start cancel request", e);
++        }
++    }
++
++    @Override public void run() {
++        long start = SystemClock.elapsedRealtime();
++        try {
++            engine.cancel();
++            Log.i(TAG, "Binder returned after " + (SystemClock.elapsedRealtime() - start) + " ms");
++        } catch (RuntimeException e) {
++            // Rejection during merge or a lost binder must never clear a pending reboot.
++            Log.w(TAG, "Engine rejected cancellation", e);
++        } finally {
++            pending.set(false);
++        }
++    }
++
++    static UpdateStatus result(int code) {
++        // system/update_engine/common/error_code.h: kUserCanceled
++        if (code == 48) {
++            Log.i(TAG, "Confirmed by update_engine (48)");
++            return UpdateStatus.INSTALLATION_CANCELLED;
++        }
++        return UpdateStatus.INSTALLATION_FAILED;
++    }
++}
+--- a/packages/apps/Updater/app/src/main/java/org/evolution/updater/updates/state/UpdateOperationState.kt
++++ b/packages/apps/Updater/app/src/main/java/org/evolution/updater/updates/state/UpdateOperationState.kt
+@@ -81,7 +81,10 @@
+ 
+                 controller.isVerifyingUpdate(downloadId) -> UpdateOperationPhase.VERIFYING
+                 status == UpdateStatus.VERIFICATION_FAILED -> UpdateOperationPhase.VERIFICATION_FAILED
+-                status == UpdateStatus.VERIFIED -> UpdateOperationPhase.VERIFIED
++                status == UpdateStatus.VERIFIED ||
++                        (status == UpdateStatus.INSTALLATION_CANCELLED &&
++                                downloadId == Update.LOCAL_ID && update.hasVerifiedPackage()) ->
++                    UpdateOperationPhase.VERIFIED
+ 
+                 controller.isWaitingForReboot(downloadId) -> UpdateOperationPhase.WAITING_FOR_REBOOT
+ 
+--- a/system/hardware/interfaces/suspend/aidl/default/SystemSuspend.cpp
++++ b/system/hardware/interfaces/suspend/aidl/default/SystemSuspend.cpp
+@@ -92,6 +92,21 @@
+     ssize_t n = TEMP_FAILURE_RETRY(read(fd, &buf[0], sizeof(buf)));
+     if (n < 0) return "";
+     return string{buf, static_cast<size_t>(n)};
++}
++
++// The standard retry/backoff, active wakelocks and wakeup_count still gate suspend.
++// Only use the shorter Wi-Fi tail after two clean sleep intervals. Never apply
++// it to an abort, an ambiguous wake, Bluetooth, or a configured larger minimum.
++static std::chrono::milliseconds t811mRadioWait(
++        bool success, std::chrono::nanoseconds duration,
++        const std::vector<std::string>& reasons, bool previousClean) {
++    if (!success || duration < 500ms || reasons.size() != 1) return 100ms;
++    const auto& reason = reasons.front();
++    if (reason != "333 wlan0" && reason != "332 BTIF_WAKEUP_IRQ") return 100ms;
++    [[clang::no_destroy]] static CachedProperty product("ro.product.device");
++    if (std::string(product.Get(nullptr)) != "T811M") return 100ms;
++    if (reason == "333 wlan0" && previousClean) return 48ms;
++    return duration >= 1s ? 80ms : 100ms;
+ }
+ 
+ static std::vector<std::string> readWakeupReasons(int fd) {
+@@ -347,6 +362,7 @@
+     std::thread autosuspendThread([this] {
+         auto autosuspendLock = std::unique_lock(mAutosuspendLock);
+         bool shouldSleep = true;
++        bool previousClean = false;
+ 
+         while (true) {
+             {
+@@ -432,6 +448,24 @@
+             updateSleepTime(success, suspendTime);
+ 
+             std::vector<std::string> wakeupReasons = readWakeupReasons(mWakeupReasonsFd);
++            const auto radioWait = t811mRadioWait(success, suspendTime.suspendTime,
++                                                  wakeupReasons, previousClean);
++            previousClean = success && suspendTime.suspendTime >= 500ms &&
++                            suspendTime.suspendTime >= kSleepTimeConfig.shortSuspendThreshold;
++            if (radioWait < 100ms) {
++                std::scoped_lock infoLock(mSuspendInfoLock);
++                if (mSleepState == SuspendSleepState::NORMAL && mSleepTime == 100ms &&
++                    kSleepTimeConfig.baseSleepTime == 100ms &&
++                    kSleepTimeConfig.postResumeMinStayAwakeTime <= radioWait &&
++                    suspendTime.suspendTime >= kSleepTimeConfig.shortSuspendThreshold) {
++                    mSleepTime = radioWait;
++                    if (radioWait == 48ms) {
++                        ATRACE_INSTANT_FOR_TRACK(ATRACE_TRACK_BACKOFF, "T811M wlan 48ms");
++                    } else {
++                        ATRACE_INSTANT_FOR_TRACK(ATRACE_TRACK_BACKOFF, "T811M radio 80ms");
++                    }
++                }
++            }
+             if (wakeupReasons == std::vector<std::string>({kUnknownWakeup})) {
+                 LOG(INFO) << "Unknown/empty wakeup reason. Re-opening wakeup_reason file.";
+ 
+--- a/system/update_engine/payload_consumer/payload_verifier.cc
++++ b/system/update_engine/payload_consumer/payload_verifier.cc
+@@ -95,9 +95,7 @@
+ 
+ bool PayloadVerifier::VerifySignature(
+     const string& signature_proto, const brillo::Blob& sha256_hash_data) const {
+-  LOG(INFO) << "Payload signature verification skipped";
+-  return true;
+-  /*TEST_AND_RETURN_FALSE(!public_keys_.empty());
++  TEST_AND_RETURN_FALSE(!public_keys_.empty());
+ 
+   Signatures signatures;
+   LOG(INFO) << "signature blob size = " << signature_proto.size();
+@@ -142,7 +140,7 @@
+   for (const auto& sig_hash_data : tested_hashes) {
+     utils::HexDumpVector(sig_hash_data);
+   }
+-  return false;*/
++  return false;
+ }
+ 
+ bool PayloadVerifier::VerifyRawSignature(
+--- a/system/sepolicy/private/genfs_contexts
++++ b/system/sepolicy/private/genfs_contexts
+@@ -371,3 +371,14 @@
+ genfscon bpf /tethering u:object_r:fs_bpf_tethering:s0
+ genfscon bpf /uprobestats u:object_r:fs_bpf_uprobestats:s0
+ genfscon bpf /vendor u:object_r:fs_bpf_vendor:s0
++
++# T811M hardware performance events
++genfscon tracefs /events/t811m/memory_sample/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/ufs/ufshcd_clk_gating/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/ufs/ufshcd_clk_scaling/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/ufs/ufshcd_profile_clk_gating/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/ufs/ufshcd_profile_clk_scaling/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/ufs/ufshcd_profile_hibern8/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/ufs_mtk/ufs_mtk_clk_scale/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/interconnect/icc_set_bw/ u:object_r:debugfs_tracing:s0
++genfscon tracefs /events/interconnect/icc_set_bw_end/ u:object_r:debugfs_tracing:s0
+--- a/system/core/rootdir/init.rc
++++ b/system/core/rootdir/init.rc
+@@ -1404,3 +1404,9 @@
+ on property:sys.snapshotctl.unmap=requested
+     exec - root root system -- /system/bin/snapshotctl unmap
+     setprop sys.snapshotctl.unmap "finished"
++
++# T811M: the encrypted /data bdi is independent of the UFS LUN and dm-0..5.
++# Keep early boot untouched. Bound explicit sequential hints to 16 windows.
++on property:sys.boot_completed=1 && property:ro.product.device=T811M && property:dev.mnt.dev.data=*
++    write /sys/block/${dev.mnt.dev.data}/queue/read_ahead_kb 512
++    write /dev/sys/fs/by-name/userdata/seq_file_ra_mul 16
+--- a/vendor/lineage/build/tasks/build-manifest_xml.mk
++++ b/vendor/lineage/build/tasks/build-manifest_xml.mk
+@@ -16,9 +16,9 @@
+ MANIFEST_EXCLUDES := |$(MANIFEST_EXCLUDES)
+ endif
+ 
+-$(INSTALLED_BUILD_MANIFEST_XML_TARGET):
++$(INSTALLED_BUILD_MANIFEST_XML_TARGET): device/alldocube/T811M/source-manifest.xml
+ 	mkdir -p $(dir $@)
+-	REPO_TRACE=0 python3 .repo/repo/repo manifest -o - -r | grep -Ev "proprietary_$(MANIFEST_EXCLUDES)" > $@
++	grep -Ev "proprietary_$(MANIFEST_EXCLUDES)" $< > $@
+ 
+ .PHONY: build-manifest.xml
+ build-manifest.xml: $(INSTALLED_BUILD_MANIFEST_XML_TARGET)

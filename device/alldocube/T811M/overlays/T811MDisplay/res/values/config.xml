@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Generic fallback only. Keep app min/max bounds, user overrides and split-screen rules. -->
+    <item name="config_fixedOrientationLetterboxAspectRatio" format="float" type="dimen">1.3333334</item>
+    <item name="config_letterboxDefaultMinAspectRatioForUnresizableApps" format="float" type="dimen">1.3333334</item>
+    <bool name="config_appCompatUserAppAspectRatioSettingsIsEnabled">true</bool>
+    <bool name="config_appCompatUserAppAspectRatioFullscreenIsEnabled">true</bool>
+</resources>
