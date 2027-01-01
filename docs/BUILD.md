@@ -109,6 +109,8 @@ bash scripts/stock-inputs.sh "$WORK/iPlay50_mini_Pro_V1.0_20260302.zip" \
 
 prepare 先检查补丁涉及的项目 HEAD，再应用补丁并拷入设备树。已有设备树时会停止。stock-inputs.sh 从指定原厂包提取 Image.gz、dtb、dtbo、两组模块及加载表。普通用户运行 debugfs 可能看到不能改属主的提示，仍须通过全部 379 项校验。
 
+如需预置官方应用宝，完成 prepare 后按[应用宝导入与验证说明](../device/alldocube/T811M/prebuilt/TencentAppStore/README.md)准备单独的 APK。未导入时跳过该模块。原有 r31b 归档保持不变。
+
 还需准备两类输入。
 
 1. 将匹配的头文件树放入 device/alldocube/T811M-kernel/kernel-headers/，含 Makefile、include、usr/include 和架构头。历史树中 Makefile 标注 5.10.177，生成头 utsrelease.h 标注 5.10.234-android12-9-g1377cd04f1a2。它供 Android 构建兼容使用。**不要刷这里的 5.10 内核，也不要直接刷 Android 默认输出的 boot 和 super。**

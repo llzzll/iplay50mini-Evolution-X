@@ -55,3 +55,6 @@
 *.cmd
 modules.order
 Module.symvers
+
+# Third-party store inputs are unpacked in the Android working tree only.
+/device/alldocube/T811M/prebuilt/TencentAppStore/jni/

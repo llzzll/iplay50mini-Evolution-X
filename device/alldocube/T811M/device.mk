@@ -447,3 +447,8 @@ $(call inherit-product, vendor/alldocube/T811M/T811M-vendor.mk)
 # Retain the stock FCM 6 requirements for the Android 12 vendor and 5.10 GKI.
 PRODUCT_COPY_FILES += \
     device/alldocube/T811M/vintf/compatibility_matrix.6.xml:$(TARGET_COPY_OUT_SYSTEM)/etc/vintf/compatibility_matrix.6.xml
+
+# The official APK is a separate, local-only build input.
+ifneq ($(wildcard device/alldocube/T811M/prebuilt/TencentAppStore/TencentAppStore.apk),)
+PRODUCT_PACKAGES += TencentAppStore
+endif
