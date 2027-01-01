@@ -21,7 +21,7 @@
 - [ota](ota) 包含 Virtual A/B 全量和增量打包器、独立验签脚本、分区及镜像摘要。支持 Evolution X 原生本地更新入口，未部署在线更新源。
 - [scripts](scripts) 提供原厂包校验、Android 输入提取、补丁应用及只读 Fastboot 检查。
 
-r32 是 r31b 上的可撤销待机参数实验，未生成独立 ROM。后续增量基准仍为 r31b。
+r32 是 r31b 上的可撤销待机参数实验，未生成独立 ROM。[r34 充电驱动](docs/BUILD.md#可选的-r34-充电驱动)与[应用宝预置](device/alldocube/T811M/prebuilt/TencentAppStore/README.md)均为独立选项。原 r31b 的镜像和更新摘要不变。若实机改过 boot，更新前要核对实际源分区。
 
 ## 来源与许可
 

@@ -1,0 +1,396 @@
+--- a/t811m_supply.c
++++ b/t811m_supply.c
+@@ -2 +2 @@
+-// SC8989x monitoring for T811M. Default to 500 mA except on validated fixed 9V PD. Never enable OTG or charging.
++// T811M r34: fixed 9 V only. Never enable OTG or charging.
+@@ -16,0 +17,7 @@
++	bool cooler_ready, board_ok;
++	int pd_code, cell_ua, gate, fault_bits, dpm_bits;
++	u64 holdoff, ramp_tick;
++	int ramp_ma;
++	u64 last_poll, next_step, cooldown;
++	u64 room_since, fine_since, retry_after;
++	int rejected, recoveries;
+@@ -154 +161,20 @@
+-static struct attribute *contract_attrs[] = { &dev_attr_pd_contract.attr, NULL };
++/* Read-only, cached diagnostics. Never consume a fault latch here. */
++static ssize_t pd_policy_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = dev_get_drvdata(dev);
++	struct monitor *m = power_supply_get_drvdata(psy);
++	int len;
++
++	mutex_lock(&m->thermal_lock);
++	len = sysfs_emit(buf,
++		"r34 board=%d cooler=%d cap=%d cell=%d owned=%d gate=%d fault=%d dpm=%d reject=%d recoveries=%d rev=4\n",
++		m->board_ok, m->cooler_ready, m->ichg_cap, m->cell_ua,
++		m->pd_code * 60, m->gate, m->fault_bits, m->dpm_bits,
++		m->rejected * 60, m->recoveries);
++	mutex_unlock(&m->thermal_lock);
++	return len;
++}
++static DEVICE_ATTR_RO(pd_policy);
++static struct attribute *contract_attrs[] = {
++	&dev_attr_pd_contract.attr, &dev_attr_pd_policy.attr, NULL
++};
+@@ -193,0 +220,152 @@
++/* With the board defaults only the 33-step (1.98 A) LK setting may be
++ * raised. Restore that value on loss of eligibility, never override a
++ * lower request. Set ownership before writing: the readback can fail. */
++static int release_pd_locked(struct monitor *m)
++{
++	int ret = 0;
++
++	m->next_step = 0;
++	m->last_poll = 0;
++	m->room_since = m->fine_since = m->retry_after = 0;
++	m->rejected = 0;
++	if (m->pd_code) {
++		ret = cap_field(m->client, 4, 0x7f, 33);
++		if (!ret)
++			m->pd_code = 0;
++	}
++	return ret;
++}
++
++static int restrict_locked(struct monitor *m)
++{
++	int ret = release_pd_locked(m);
++	int err = usb_limits(m->client);
++
++	return ret ? ret : err;
++}
++
++/* All conditions here are additional to normal_battery and taper_limit.
++ * Recheck at the point of programming. Do not touch watchdog, safety
++ * timer, charger enable, JEITA, OTG, termination, or input protection. */
++static int step_pd_locked(struct monitor *m, int ma, int ceiling)
++{
++	struct i2c_client *c = m->client;
++	u64 now = ktime_divns(ktime_get_boottime(), NSEC_PER_SEC);
++	bool recovering = false;
++	int raw, target, status, ctrl, timer, cv, therm, dpm, in, ret, fault;
++
++	/* Dropping current can lower cell voltage and immediately undo
++	 * the trigger. Hold off upward transitions for a full minute. */
++	if (ma == 2000 && m->pd_code && ceiling <= 1980000)
++		m->cooldown = now + 60;
++	if (ma != 2000 || ceiling <= 1980000 || !m->cooler_ready ||
++	    m->ichg_cap >= 0 || m->ichg_saved >= 0 || READ_ONCE(m->paused) ||
++	    now < m->cooldown || !m->board_ok)
++		return release_pd_locked(m);
++	if (m->last_poll && now > m->last_poll + 6)
++		return release_pd_locked(m);
++	status = i2c_smbus_read_byte_data(c, 0x0b);
++	ctrl = i2c_smbus_read_byte_data(c, 3);
++	timer = i2c_smbus_read_byte_data(c, 7);
++	cv = i2c_smbus_read_byte_data(c, 6);
++	therm = i2c_smbus_read_byte_data(c, 0x0e);
++	dpm = i2c_smbus_read_byte_data(c, 0x13);
++	in = i2c_smbus_read_byte_data(c, 0);
++	raw = i2c_smbus_read_byte_data(c, 4);
++	fault = i2c_smbus_read_byte_data(c, 0x0c);
++	m->fault_bits = fault;
++	m->dpm_bits = dpm;
++	if (status < 0 || (status >> 5) < 3 || (status >> 5) >= 7 ||
++	    (status & 0x1c) != 0x14 || ctrl < 0 || (ctrl & 0x30) != 0x10 ||
++	    timer < 0 || !(timer & 8) || cv < 0 || (cv >> 2) != 32 ||
++	    therm < 0 || (therm & 128) || dpm < 0 || (dpm & 0x80) ||
++	    in < 0 || (in & 0xbf) != 38 || raw < 0 || m->mv < 8700 ||
++	    m->mv > 9400 || contract() != 2000 ||
++	    fault != 0) {
++		m->gate = fault ? 2 : (therm & 128) ? 3 : (dpm & 128) ? 8 : 5;
++		m->holdoff = now + 60;
++		return -EIO;
++	}
++	/* REG13[6] reports operating at the input current limit. At
++	 * 500 mA this is expected. Forcing 500 mA again on that signal
++	 * creates a self-sustaining loop. Keep the qualified input budget,
++	 * drop any boost and restart qualification only after it clears.
++	 * REG13[7] (voltage collapse) remains a hard restriction above. */
++	if (dpm & 0x40) {
++		m->gate = 4;
++		return release_pd_locked(m);
++	}
++	if (raw != (m->pd_code ? m->pd_code : 33)) {
++		m->gate = 6;
++		m->cooldown = now + 60;
++		return release_pd_locked(m);
++	}
++	m->gate = 0;
++	m->last_poll = now;
++	target = min(47, ceiling / 60000);
++	if (!m->next_step)
++		m->next_step = now + 12;
++	if (now >= m->retry_after)
++		m->rejected = 0;
++	if (target <= raw) {
++		m->room_since = m->fine_since = 0;
++		if (target == raw)
++			return 0;
++	} else {
++		/* A fresh ceiling >= 39 implies at least 4 mV to the
++		 * 4175 mV knee and >= 19 C. Do not infer headroom from
++		 * cached UI voltage. Reject isolated high samples. */
++		if (!m->room_since)
++			m->room_since = now;
++		if (target < 39)
++			m->fine_since = 0;
++		else if (!m->fine_since)
++			m->fine_since = now;
++		if (now < m->next_step || now < m->room_since + 6)
++			return 0;
++		if (m->rejected) {
++			/* Keep the failed level blocked for 60 s. Only
++			 * intermediate DAC steps can recover sooner. */
++			if (!m->fine_since || now < m->fine_since + 6 ||
++			    m->rejected > 40 || raw >= 39 || raw + 1 >= m->rejected)
++				return 0;
++			recovering = true;
++		}
++		target = min(target, raw + ((recovering ||
++				(raw >= 36 && target <= 43)) ? 1 : 3));
++	}
++	if (contract() != 2000 || i2c_smbus_read_byte_data(c, 4) != raw)
++		return -EAGAIN;
++	m->pd_code = target;
++	ret = i2c_smbus_write_byte_data(c, 4, target);
++	if (ret || i2c_smbus_read_byte_data(c, 4) != target ||
++	    contract() != 2000) {
++		m->gate = 7;
++		m->holdoff = now + 60;
++		return -EIO;
++	}
++	m->room_since = m->fine_since = 0;
++	if (target < raw) {
++		m->rejected = raw;
++		m->retry_after = now + 60;
++	} else if (recovering) {
++		m->recoveries++;
++	}
++	m->next_step = now + (target < raw ? 24 : 12);
++	return 0;
++}
++
++static int cell_ceiling(void)
++{
++	struct power_supply *bat = power_supply_get_by_name("battery");
++	int ceiling;
++
++	if (!bat)
++		return 0;
++	ceiling = value(bat, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX);
++	if (value(bat, POWER_SUPPLY_PROP_PRESENT) != 1)
++		ceiling = 0;
++	power_supply_put(bat);
++	return ceiling;
++}
++
+@@ -253 +431,4 @@
+-	ret = update_ichg_locked(m, false);
++	ret = m->ichg_cap >= 0 ? release_pd_locked(m) : 0;
++	if (!ret)
++		ret = update_ichg_locked(m, false);
++	m->cooler_ready = !ret;
+@@ -264,0 +446,58 @@
++/* At fixed 9 V, soft-start the INPUT budget as well as ICHG. Don't
++ * advance on repeated notifier callbacks in the same two-second window.
++ * A change in hardware IIN or a stale worker invalidates ramp progress.
++ * IINDPM is expected at low budgets. Never advance ICHG under IINDPM. */
++static int ramp_input_locked(struct monitor *m, int ma)
++{
++	struct i2c_client *c = m->client;
++	u64 now = ktime_divns(ktime_get_boottime(), NSEC_PER_SEC);
++	int in, limit, dpm, therm, fault;
++
++	if (ma != 2000) {
++		m->ramp_ma = 0;
++		return ma;
++	}
++	in = i2c_smbus_read_byte_data(c, 0);
++	if (in < 0 || (in & 0x80))
++		goto fallback;
++	limit = 100 + (in & 63) * 50;
++	if (limit != m->ramp_ma || now > m->ramp_tick + 6)
++		m->ramp_ma = 0;
++	if (m->ramp_ma == 2000) {
++		m->ramp_tick = now;
++		return ma;
++	}
++	dpm = i2c_smbus_read_byte_data(c, 0x13);
++	therm = i2c_smbus_read_byte_data(c, 0x0e);
++	fault = i2c_smbus_read_byte_data(c, 0x0c);
++	m->dpm_bits = dpm;
++	m->fault_bits = fault;
++	if (dpm < 0 || therm < 0 || (therm & 128) || fault ||
++	    m->mv < 8700 || m->mv > 9400) {
++		m->gate = fault ? 2 : (therm & 128) ? 3 : 5;
++		m->holdoff = now + 60;
++		goto fallback;
++	}
++	if (dpm & 128) {
++		m->gate = 8;
++		/* If already restricted, wait for a fresh clear sample.
++		 * Keep the full lockout after any loaded VINDPM event. */
++		if (limit > 500)
++			m->holdoff = now + 60;
++		goto fallback;
++	}
++	if (m->pd_code || contract() != 2000)
++		goto fallback;
++	if (!m->ramp_ma) {
++		m->ramp_ma = 500;
++		m->ramp_tick = now;
++	} else if (now >= m->ramp_tick + 2) {
++		m->ramp_ma = min(2000, m->ramp_ma + 250);
++		m->ramp_tick = now;
++	}
++	m->gate = 0;
++	return m->ramp_ma;
++fallback:
++	m->ramp_ma = 0;
++	return 500;
++}
+@@ -314 +553 @@
+-	int battery_uv = 0;
++	int battery_uv = 0, ceiling = 0;
+@@ -329 +568 @@
+-		/* Never increase ICHG or CV. Require fast-charge state, non-host,
++		/* Select input limit only. Never raise CV. Require fast-charge state, non-host,
+@@ -348,0 +588,3 @@
++
++		if (ma == 2000)
++			ceiling = cell_ceiling();
+@@ -350 +592,2 @@
+-		if (update_ichg_locked(m, ok))
++		if (update_ichg_locked(m, ok)) {
++			ma = 500;
+@@ -352 +595,13 @@
+-		if (m->ichg_cap >= 0 || m->ichg_saved >= 0)
++		}
++		m->cell_ua = ceiling;
++		if (ma == 2000 && ceiling <= 0) {
++			m->gate = 1;
++			m->holdoff = ktime_divns(ktime_get_boottime(), NSEC_PER_SEC) + 60;
++			ma = 500;
++		}
++		if (ktime_divns(ktime_get_boottime(), NSEC_PER_SEC) < m->holdoff)
++			ma = 500;
++		/* A failed REG04 restoration leaves ownership with the
++		 * worker. Keep IIN restricted until restoration is confirmed. */
++		if (m->ichg_cap >= 0 || m->ichg_saved >= 0 ||
++		    (m->pd_code && !m->next_step))
+@@ -356 +611,2 @@
+-		if (apply_limit(c, ma)) {
++		ma = ramp_input_locked(m, ma);
++		if (apply_limit(c, ma) || step_pd_locked(m, ma, ceiling)) {
+@@ -358 +614 @@
+-			usb_limits(c);
++			restrict_locked(m);
+@@ -378 +634,8 @@
+-	if (usb_limits(m->client)) { pause_updates(m, false); schedule_delayed_work(&m->update, HZ); return -EIO; }
++	mutex_lock(&m->thermal_lock);
++	if (restrict_locked(m)) {
++		mutex_unlock(&m->thermal_lock);
++		pause_updates(m, false);
++		schedule_delayed_work(&m->update, HZ);
++		return -EIO;
++	}
++	mutex_unlock(&m->thermal_lock);
+@@ -401,0 +665 @@
++	u32 board_ma;
+@@ -408 +672 @@
+-	if (usb_limits(c))return -EIO;
++	if (usb_limits(c) || cap_field(c, 4, 0x7f, 33)) return -EIO;
+@@ -413,0 +678,2 @@
++	m->board_ok = !of_property_read_u32(c->dev.of_node, "sc,sc8989x,ichg_limit",
++					     &board_ma) && board_ma == 3000;
+@@ -433 +699,13 @@
+-	usb_limits(c);
++	mutex_lock(&m->thermal_lock);
++	restrict_locked(m);
++	mutex_unlock(&m->thermal_lock);
++}
++static void supply_shutdown(struct i2c_client *c)
++{
++	struct monitor *m = i2c_get_clientdata(c);
++
++	pause_updates(m, true);
++	cancel_delayed_work_sync(&m->update);
++	mutex_lock(&m->thermal_lock);
++	restrict_locked(m);
++	mutex_unlock(&m->thermal_lock);
+@@ -439 +717 @@
+-	.probe=probe,.remove=detach,
++	.probe=probe,.remove=detach,.shutdown=supply_shutdown,
+@@ -441,0 +720 @@
++MODULE_DESCRIPTION("T811M fixed-PD supply and guarded battery charge control");
+--- a/mtk_battery.c
++++ b/mtk_battery.c
+@@ -392,0 +393 @@
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+@@ -511,0 +513,43 @@
++}
++
++/* R34: a new measurement for the PD path. The UI may display cached
++ * values while the ADC is unavailable, but those cannot authorize a raise.
++ * Return microamps, zero means the input must stay in restricted mode. */
++static int t811m_cell_limit(struct mtk_battery *gm)
++{
++	int present, mv, ibat, temp, soc;
++
++	if (!gm->is_probe_done || gm->disableGM30 || gm->fixed_bat_tmp != 0xffff ||
++	    !smp_load_acquire(&gm->cc_soc_ready))
++		return 0;
++	soc = READ_ONCE(gm->ui_soc);
++	if (soc < 1 || soc >= 80 ||
++	    gauge_get_property(GAUGE_PROP_BATTERY_EXIST, &present) < 0 || present != 1 ||
++	    gauge_get_property(GAUGE_PROP_BATTERY_VOLTAGE, &mv) < 0 ||
++	    mv < 3300 || mv >= 4300 ||
++	    gauge_get_property(GAUGE_PROP_BATTERY_CURRENT, &ibat) < 0 ||
++	    ibat >= 29700 ||
++	    force_get_tbat_internal(gm, true, &temp) || temp < 16 || temp >= 39)
++		return 0;
++
++	/* ibat is in 0.1 mA units. Avoid raising the limit under heavy
++	 * system load or after the cell has already entered the CV knee. */
++	if (ibat < 13000 || temp < 18 || temp >= 35 || soc >= 65 ||
++	    mv < 3500 || mv >= 4200)
++		return 1980000;
++	if (temp == 18 || temp >= 34 || mv >= 4175)
++		return 2160000;
++	/* Anticipate the 4175 mV knee on fresh ADC values. A 60 mA
++	 * step moved the cell by about 6-7 mV on this board. These
++	 * additional bands can only REDUCE the previous limits. */
++	if (mv >= 4174)
++		return 2220000;
++	if (mv >= 4172)
++		return 2280000;
++	if (mv >= 4168)
++		return 2340000;
++	if (temp == 19 || temp >= 33 || mv >= 4150 || soc >= 55)
++		return 2400000;
++	if (temp == 20 || temp >= 32 || mv >= 4125)
++		return 2580000;
++	return 2820000;
+@@ -593,0 +638,5 @@
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		/* Avoid ADC work on battery-only uevents. */
++		val->intval = bs_data->bat_status == POWER_SUPPLY_STATUS_CHARGING ?
++			t811m_cell_limit(gm) : 0;
+--- a/charger_cooling.c
++++ b/charger_cooling.c
+@@ -238,0 +239,7 @@
++	/* Publish the actual initial limit only after thermal registration.
++	 * Never clear a throttle applied by a concurrent thermal callback. */
++	mutex_lock(&charger_cooler_lock);
++	ret = charger_cdev->throttle(charger_cdev, charger_cdev->target_state);
++	mutex_unlock(&charger_cooler_lock);
++	if (ret)
++		dev_warn(dev, "initial charge limit not acknowledged: %d\n", ret);
+@@ -261,0 +269,4 @@
++	/* With no cooler installed leave charging restricted. */
++	mutex_lock(&charger_cooler_lock);
++	charger_cdev->throttle(charger_cdev, CHARGER_STATE_NUM - 1);
++	mutex_unlock(&charger_cooler_lock);

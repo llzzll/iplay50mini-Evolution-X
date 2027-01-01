@@ -92,6 +92,17 @@ python3 kernel/abi.py "$WORK/ramdisk/six"
 bash kernel/check-modules.sh "$WORK/ramdisk/six"
 ~~~
 
+## 可选的 r34 充电驱动
+
+[r34 补丁](../kernel/r34/r34.patch)包含 r33 到 r34 的累计改动，针对 T811M 的固定 9 V PD 路径。先按上节准备与 r31b 相匹配的内核源码，需要 GNU patch、C 编译器及 Python 3。以下命令仅在新目录中准备源码并运行主机测试。
+
+~~~bash
+cd "$PORT"
+bash kernel/r34/prepare.sh "$WORK/r34"
+~~~
+
+脚本校验三个原文件，应用补丁，再用实测版源码摘要核对结果。每次运行都要指定新的输出目录。输出位于 `$WORK/r34/candidate`。供电、燃料计和温控驱动分别对应 t811m_supply.ko、mt6358_battery.ko 和 charger_cooling.ko。测试覆盖电压和温度边界、温控优先级、插拔、总线错误、降档恢复及模拟负载。脚本不修改原内核树，不生成或刷入 boot。不要把新模块混入原版 r31b 的复现校验。
+
 ## 开发 Android
 
 [清单](../device/alldocube/T811M/source-manifest.xml)固定了 1259 个项目，不含本仓库设备目录及专有组件。历史环境由 LineageOS 和 Evolution X 的多个项目组合而成，替换为最新分支可能导致补丁不适用。以下为新工作树准备流程，本次未从公网同步全部工程。
